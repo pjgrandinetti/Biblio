@@ -202,6 +202,85 @@
     const LATEX_SKIP_FIELDS = ['url', 'doi', 'eprint', 'file', 'ids'];
     const COMPILES_ANYWAY = [0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026];
 
+    const LATEX_TYPESET_FIELDS = ['author', 'editor', 'title', 'booktitle', 'journal', 'publisher', 'series', 'school',
+        'institution', 'organization', 'address', 'note', 'howpublished', 'edition', 'pages',
+        'volume', 'number', 'year', 'month', 'type'];
+    const MATH_ONLY_COMMANDS = 'alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|phi|varphi|chi|psi|omega' +
+        '|Gamma|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega|bar|hat|vec|overline|cdot|cdots|times|pm|leq|geq|neq|approx|sim' +
+        '|infty|rightarrow|leftarrow|leftrightarrow|partial|nabla|frac|sqrt|circ|prime|dagger';
+    const HTML_ENTITY_FIXES = { '&amp;': '\\&', '&lt;': '$<$', '&gt;': '$>$', '&nbsp;': '~', '&quot;': '"' };
+
+    /**
+     * Structural LaTeX checks that character tests cannot make: HTML left over from publishers'
+     * metadata, unbalanced or nested math, commands used in the wrong mode, and formulas set in math.
+     * Returns { errors, style, fixed }. Mirrors latexStructureIssues() in api.php.
+     */
+    function latexStructureIssues(field, value, fixed) {
+        const errors = [];
+        const style = [];
+        const unique = list => [...new Set(list)];
+
+        const entities = value.match(/&(amp|lt|gt|nbsp|quot);/g);
+        if (entities) {
+            errors.push(`HTML entity in ${field}: ${unique(entities).join(', ')}`);
+            fixed = fixed.replace(/&(amp|lt|gt|nbsp|quot);/g, m => HTML_ENTITY_FIXES[m]);
+        }
+        if (!LATEX_TYPESET_FIELDS.includes(field.toLowerCase())) {
+            return { errors, style, fixed };
+        }
+        const markup = value.match(/<\/?(?:sub|sup|i|b|em|strong|scp|mml:[a-z]+)\b[^>]*>|\[(?:sub|sup) [^\]]*\]/gi);
+        if (markup) {
+            errors.push(`HTML or publisher markup in ${field}: ${unique(markup).slice(0, 4).join(', ')}`);
+        }
+
+        // Split into text and math on unescaped $
+        const work = value.replace(/\\(?:url|href|verb)\s*\{[^{}]*\}/g, '').split('\\$').join('');
+        const parts = work.split('$');
+        if (parts.length % 2 === 0) {
+            errors.push(`Unbalanced $ in ${field} (write a literal dollar sign as \\$)`);
+            return { errors, style, fixed };
+        }
+
+        const mathOnly = new RegExp('\\\\(?:' + MATH_ONLY_COMMANDS + ')(?![A-Za-z])', 'g');
+        parts.forEach((part, i) => {
+            if (i % 2 === 0) {
+                const commands = part.match(mathOnly);
+                if (commands) {
+                    errors.push(`Math command outside $...$ in ${field}: ${unique(commands).join(', ')}`);
+                }
+                const scripts = part.match(/(?<!\\)[_^]/);
+                if (scripts) {
+                    errors.push(`'${scripts[0]}' outside $...$ in ${field}`);
+                }
+                return;
+            }
+            const shown = '$' + part + '$';
+            const plain = part.split('\\{').join('').split('\\}').join('');
+            if (plain.split('{').length !== plain.split('}').length) {
+                errors.push(`Nested or broken math in ${field}: ${shown}`);
+                return;
+            }
+            if (/_(?:\{[^{}]*\}|[^{\\\s])\s*_|\^(?:\{[^{}]*\}|[^{\\\s])\s*\^/.test(part)) {
+                errors.push(`Double subscript or superscript in ${field}: ${shown}`);
+            }
+            const textCommands = part.match(/\\text(?:endash|emdash|quote[a-z]+)\b|\\(?:l|L|o|O|ss|ae|AE|aa|AA)(?![A-Za-z])/g);
+            if (textCommands) {
+                errors.push(`Text command inside math in ${field}: ${unique(textCommands).join(', ')}`);
+            }
+            if (/[^\x00-\x7F]/.test(part)) {
+                errors.push(`Non-ASCII character inside math in ${field}: ${shown}`);
+                fixed = value; // the character replacements are written for text, not math: correct by hand
+            }
+            const bare = part
+                .replace(/\\(?:mathrm|mathit|mathbf|mbox|hbox|text|textrm|textit|textbf)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')
+                .replace(/\\[A-Za-z]+/g, '');
+            if (/[A-Za-z]{2,}/.test(bare)) {
+                style.push(`Letters in math mode print in italics in ${field}: ${shown} (write a formula as {SiO$_{2}$}, a label with \\mathrm{})`);
+            }
+        });
+        return { errors, style, fixed };
+    }
+
     /**
      * Check fields for text that breaks or mis-renders in LaTeX.
      * Returns one item per affected field: { field, severity, messages, original, fixed, needsManualFix }.
@@ -251,6 +330,11 @@
                 fixed = [...fixed].map(ch => (ch in UNICODE_LATEX_MAP ? UNICODE_LATEX_MAP[ch] : ch)).join('');
             }
 
+            const structure = latexStructureIssues(field, value, fixed);
+            if (structure.errors.length > 0) severity = 'error';
+            messages.push(...structure.errors, ...structure.style);
+            fixed = structure.fixed;
+
             if (messages.length > 0) {
                 results.push({ field, severity, messages, original: value, fixed, needsManualFix });
             }
@@ -275,7 +359,7 @@
             elements.dbBanner.innerHTML = '';
             return;
         }
-        elements.dbBanner.innerHTML = `${count} ${count === 1 ? 'entry has' : 'entries have'} characters that may not compile in LaTeX.` +
+        elements.dbBanner.innerHTML = `${count} ${count === 1 ? 'entry has' : 'entries have'} text that may not compile in LaTeX.` +
             ' <button id="btn-banner-review" class="btn btn-small btn-secondary">Review</button>';
         elements.dbBanner.style.display = 'block';
         elements.dbBanner.querySelector('#btn-banner-review').addEventListener('click', () => elements.btnValidate.click());

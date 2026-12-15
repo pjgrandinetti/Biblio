@@ -81,9 +81,22 @@ make every addition and correction here, then download the file again and replac
 - **Former keys (aliases).** When a citekey changes, by hand or through Deduplicate & Rekey, the old key is
   kept in the entry's `ids` field. Search, import, compare, and subset export all recognize former keys.
   Biber reads `ids` natively, so a manuscript citing an old key still resolves; BibTeX ignores the field.
-- **LaTeX checks.** Saving an entry warns about unescaped `&`, `%`, `#` and about Unicode symbols, Greek
-  letters, and private-use characters that pdfLaTeX cannot typeset, and offers replacements. Accented
-  Latin letters are accepted. A banner on the main page counts the entries that still have such characters.
+- **LaTeX checks.** Saving an entry warns about text that will stop a LaTeX build, and offers a
+  replacement where a safe one exists. A banner on the main page counts the entries that still have such
+  text, and Tools → Validate Entries lists them. The checks cover:
+  - unescaped `&`, `%`, `#`, and Unicode symbols, Greek letters, and private-use characters that pdfLaTeX
+    cannot typeset (accented Latin letters are accepted);
+  - HTML left over from publishers' metadata: entities such as `&amp;`, tags such as `<sub>`, and
+    `[sup 7]`-style markup;
+  - math mode: an unbalanced `$` (a literal dollar sign must be written `\$`), nested math such as
+    `$_{$\pi$}$`, a double subscript or superscript, a text command inside math (`\textendash`), a
+    non-ASCII character inside math, a math command outside math (`\alpha`, `\bar`), and `_` or `^`
+    outside math.
+
+  Formulas set entirely in math mode, such as `{$(Na_{2}O)$}`, compile but print in italics; they are
+  reported as a style note, not as an error. The structural checks apply to the fields BibTeX typesets
+  (author, title, journal, and so on), not to abstracts or links. The same checks run in the browser
+  (`app.js`) and on the server (`api.php`); keep the two in step when changing either.
 
 ## Scripted Access (API)
 

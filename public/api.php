@@ -1423,10 +1423,91 @@ function unicodeLatexMap(): array {
 }
 
 /**
+ * Fields whose text BibTeX typesets, and which are therefore checked for LaTeX structure
+ */
+function latexTypesetFields(): array {
+    return ['author', 'editor', 'title', 'booktitle', 'journal', 'publisher', 'series', 'school',
+        'institution', 'organization', 'address', 'note', 'howpublished', 'edition', 'pages',
+        'volume', 'number', 'year', 'month', 'type'];
+}
+
+/**
+ * Structural LaTeX checks that character tests cannot make: HTML left over from publishers'
+ * metadata, unbalanced or nested math, commands used in the wrong mode, and formulas set in math.
+ * Returns [error messages, style messages, value with the fixes that are safe to make].
+ * Mirrored by latexStructureIssues() in app.js.
+ */
+function latexStructureIssues(string $field, string $value, string $fixed): array {
+    $errors = [];
+    $style = [];
+
+    // HTML entities and markup (any field)
+    if (preg_match_all('/&(amp|lt|gt|nbsp|quot);/', $value, $m)) {
+        $errors[] = "HTML entity in {$field}: " . implode(', ', array_unique($m[0]));
+        $fixed = strtr($fixed, ['&amp;' => '\\&', '&lt;' => '$<$', '&gt;' => '$>$', '&nbsp;' => '~', '&quot;' => '"']);
+    }
+    if (!in_array(strtolower($field), latexTypesetFields(), true)) {
+        return [$errors, $style, $fixed];
+    }
+    if (preg_match_all('/<\/?(?:sub|sup|i|b|em|strong|scp|mml:[a-z]+)\b[^>]*>|\[(?:sub|sup) [^\]]*\]/i', $value, $m)) {
+        $errors[] = "HTML or publisher markup in {$field}: " . implode(', ', array_slice(array_unique($m[0]), 0, 4));
+    }
+
+    // Split into text and math on unescaped $
+    $work = preg_replace('/\\\\(?:url|href|verb)\s*\{[^{}]*\}/', '', $value);
+    $work = str_replace('\\$', '', $work);
+    $parts = explode('$', $work);
+    if (count($parts) % 2 === 0) {
+        $errors[] = "Unbalanced \$ in {$field} (write a literal dollar sign as \\\$)";
+        return [$errors, $style, $fixed];
+    }
+
+    $mathOnly = 'alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|phi|varphi|chi|psi|omega'
+        . '|Gamma|Delta|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega|bar|hat|vec|overline|cdot|cdots|times|pm|leq|geq|neq|approx|sim'
+        . '|infty|rightarrow|leftarrow|leftrightarrow|partial|nabla|frac|sqrt|circ|prime|dagger';
+    foreach ($parts as $i => $part) {
+        if ($i % 2 === 0) {
+            // Text
+            if (preg_match_all('/\\\\(?:' . $mathOnly . ')(?![A-Za-z])/', $part, $m)) {
+                $errors[] = "Math command outside \$...\$ in {$field}: " . implode(', ', array_unique($m[0]));
+            }
+            if (preg_match('/(?<!\\\\)[_^]/', $part, $m)) {
+                $errors[] = "'{$m[0]}' outside \$...\$ in {$field}";
+            }
+            continue;
+        }
+        // Math
+        $shown = '$' . $part . '$';
+        $plain = str_replace(['\\{', '\\}'], '', $part);
+        if (substr_count($plain, '{') !== substr_count($plain, '}')) {
+            $errors[] = "Nested or broken math in {$field}: {$shown}";
+            continue;
+        }
+        if (preg_match('/_(?:\{[^{}]*\}|[^{\\\\\s])\s*_|\^(?:\{[^{}]*\}|[^{\\\\\s])\s*\^/', $part)) {
+            $errors[] = "Double subscript or superscript in {$field}: {$shown}";
+        }
+        if (preg_match_all('/\\\\text(?:endash|emdash|quote[a-z]+)\b|\\\\(?:l|L|o|O|ss|ae|AE|aa|AA)(?![A-Za-z])/', $part, $m)) {
+            $errors[] = "Text command inside math in {$field}: " . implode(', ', array_unique($m[0]));
+        }
+        if (preg_match('/[^\x00-\x7F]/', $part)) {
+            $errors[] = "Non-ASCII character inside math in {$field}: {$shown}";
+            $fixed = $value; // the character replacements are written for text, not math: correct by hand
+        }
+        $bare = preg_replace('/\\\\(?:mathrm|mathit|mathbf|mbox|hbox|text|textrm|textit|textbf)\s*\{(?:[^{}]|\{[^{}]*\})*\}/', '', $part);
+        $bare = preg_replace('/\\\\[A-Za-z]+/', '', $bare);
+        if (preg_match('/[A-Za-z]{2,}/', $bare)) {
+            $style[] = "Letters in math mode print in italics in {$field}: {$shown} (write a formula as {SiO\$_{2}\$}, a label with \\mathrm{})";
+        }
+    }
+    return [$errors, $style, $fixed];
+}
+
+/**
  * Check an entry's fields for text that breaks or mis-renders in LaTeX.
  * Returns a list of issues: field, type, severity, message, and (when one is known) a suggested fix.
- * severity "error": likely to stop or corrupt a LaTeX build (unescaped & % #, symbols, Greek, private-use).
- * severity "style": typographic characters that compile but are better written in LaTeX (dashes, curly quotes).
+ * severity "error": likely to stop or corrupt a LaTeX build (unescaped & % #, symbols, Greek, private-use,
+ *   HTML entities or markup, unbalanced or nested math, commands used in the wrong mode).
+ * severity "style": compiles but is better written otherwise (dashes, curly quotes, formulas set in math).
  * Accented Latin letters are accepted. Link-like fields are not checked.
  */
 function findLatexIssues(array $fields): array {
@@ -1486,6 +1567,15 @@ function findLatexIssues(array $fields): array {
                 $messages[] = "Typographic characters better written in LaTeX in {$field}: " . implode(', ', $described);
             }
             $fixed = strtr($fixed, $map);
+        }
+
+        // Structure: HTML leftovers, math mode, commands in the wrong mode
+        [$structErrors, $structStyle, $fixed] = latexStructureIssues((string)$field, $value, $fixed);
+        if (!empty($structErrors)) {
+            $severity = 'error';
+        }
+        foreach (array_merge($structErrors, $structStyle) as $structMessage) {
+            $messages[] = $structMessage;
         }
 
         if (!empty($messages)) {
