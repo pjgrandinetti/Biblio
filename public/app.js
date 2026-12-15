@@ -28,6 +28,7 @@
         searchQuery: '',
         filterType: '',
         editingCitekey: null, // Original citekey when editing
+        acknowledgedIssues: null, // Signature of LaTeX issues the user chose to save anyway
         importData: null,
         journalAbbreviations: {}, // Loaded from journal-abbrevs.json
         properNames: [] // Loaded from proper-names.json
@@ -53,6 +54,16 @@
         btnCleanTitles: document.getElementById('btn-clean-titles'),
         btnRefreshAllDois: document.getElementById('btn-refresh-all-dois'),
         btnValidate: document.getElementById('btn-validate'),
+        btnCompare: document.getElementById('btn-compare'),
+        btnExportSubset: document.getElementById('btn-export-subset'),
+        btnChangelog: document.getElementById('btn-changelog'),
+        compareFile: document.getElementById('compare-file'),
+        subsetFile: document.getElementById('subset-file'),
+        dbBanner: document.getElementById('db-banner'),
+        modalTool: document.getElementById('modal-tool'),
+        toolTitle: document.getElementById('tool-title'),
+        toolBody: document.getElementById('tool-body'),
+        btnToolClose: document.getElementById('btn-tool-close'),
         btnDeduplicate: document.getElementById('btn-deduplicate'),
         
         // List view
@@ -155,9 +166,147 @@
         'entry-howpublished': 'howpublished',
         'entry-eprint': 'eprint',
         'entry-url': 'url',
+        'entry-ids': 'ids',
         'entry-note': 'note',
         'entry-abstract': 'abstract'
     };
+
+    // ==================== LaTeX Character Checks ====================
+    // Mirrors findLatexIssues() in api.php.
+
+    const UNICODE_LATEX_MAP = (() => {
+        const map = {
+            '≤': '$\\leq$', '≥': '$\\geq$', '×': '$\\times$', '÷': '$\\div$',
+            '±': '$\\pm$', '·': '$\\cdot$', '⋅': '$\\cdot$', '°': '$^\\circ$',
+            '−': '$-$', '–': '--', '—': '---', '‐': '-', '‑': '-',
+            '’': "'", '‘': '`', '“': '``', '”': "''", '…': '\\ldots{}',
+            '→': '$\\rightarrow$', '←': '$\\leftarrow$', '↔': '$\\leftrightarrow$',
+            '≈': '$\\approx$', '∼': '$\\sim$', '∞': '$\\infty$', '′': "$'$", '″': "$''$",
+            'µ': '$\\mu$', '²': '$^2$', '³': '$^3$', '¹': '$^1$',
+            ' ': '~', ' ': '\\,', ' ': '\\,', '​': '', '﻿': '', '­': '',
+            'α': '$\\alpha$', 'β': '$\\beta$', 'γ': '$\\gamma$', 'δ': '$\\delta$',
+            'ε': '$\\epsilon$', 'ζ': '$\\zeta$', 'η': '$\\eta$', 'θ': '$\\theta$',
+            'κ': '$\\kappa$', 'λ': '$\\lambda$', 'μ': '$\\mu$', 'ν': '$\\nu$',
+            'π': '$\\pi$', 'ρ': '$\\rho$', 'σ': '$\\sigma$', 'τ': '$\\tau$',
+            'φ': '$\\phi$', 'χ': '$\\chi$', 'ψ': '$\\psi$', 'ω': '$\\omega$',
+            'Γ': '$\\Gamma$', 'Δ': '$\\Delta$', 'Θ': '$\\Theta$', 'Λ': '$\\Lambda$',
+            'Π': '$\\Pi$', 'Σ': '$\\Sigma$', 'Φ': '$\\Phi$', 'Ψ': '$\\Psi$', 'Ω': '$\\Omega$'
+        };
+        for (let n = 0; n <= 9; n++) {
+            map[String.fromCodePoint(0x2080 + n)] = '$_' + n + '$';
+            if (n === 0 || n >= 4) map[String.fromCodePoint(0x2070 + n)] = '$^' + n + '$';
+        }
+        return map;
+    })();
+
+    const LATEX_SKIP_FIELDS = ['url', 'doi', 'eprint', 'file', 'ids'];
+    const COMPILES_ANYWAY = [0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026];
+
+    /**
+     * Check fields for text that breaks or mis-renders in LaTeX.
+     * Returns one item per affected field: { field, severity, messages, original, fixed, needsManualFix }.
+     * severity 'error' is likely to stop a build; 'style' compiles but is better written in LaTeX.
+     */
+    function findLatexIssues(fields) {
+        const results = [];
+        for (const [field, value] of Object.entries(fields || {})) {
+            if (typeof value !== 'string' || LATEX_SKIP_FIELDS.includes(field.toLowerCase())) continue;
+
+            let fixed = value;
+            let severity = 'style';
+            const messages = [];
+            const escapes = [
+                ['&', /(?<!\\)&(?!amp;|lt;|gt;|nbsp;|quot;)/g, '\\&'],
+                ['%', /(?<!\\)%/g, '\\%'],
+                ['#', /(?<!\\)#/g, '\\#']
+            ];
+            for (const [ch, pattern, replacement] of escapes) {
+                if (pattern.test(fixed)) {
+                    severity = 'error';
+                    messages.push(`Unescaped '${ch}' in ${field}`);
+                    pattern.lastIndex = 0;
+                    fixed = fixed.replace(pattern, replacement);
+                }
+            }
+
+            const odd = value.match(/[^\u0000-\u007FÀ-ÖØ-öø-ɏ]/gu);
+            const needsManualFix = [];
+            if (odd) {
+                let hard = false;
+                const described = [];
+                for (const ch of [...new Set(odd)]) {
+                    const ord = ch.codePointAt(0);
+                    const code = 'U+' + ord.toString(16).toUpperCase().padStart(4, '0');
+                    const compiles = (ord >= 0xA0 && ord <= 0xBF) || ord === 0xD7 || ord === 0xF7 || COMPILES_ANYWAY.includes(ord);
+                    if (!compiles) hard = true;
+                    described.push((/[\p{C}\p{Z}]/u.test(ch) ? '' : `"${ch}" `) + code);
+                    if (!(ch in UNICODE_LATEX_MAP)) needsManualFix.push(code);
+                }
+                if (hard) {
+                    severity = 'error';
+                    messages.push(`Characters that may not compile in LaTeX in ${field}: ${described.join(', ')}`);
+                } else {
+                    messages.push(`Typographic characters better written in LaTeX in ${field}: ${described.join(', ')}`);
+                }
+                fixed = [...fixed].map(ch => (ch in UNICODE_LATEX_MAP ? UNICODE_LATEX_MAP[ch] : ch)).join('');
+            }
+
+            if (messages.length > 0) {
+                results.push({ field, severity, messages, original: value, fixed, needsManualFix });
+            }
+        }
+        return results;
+    }
+
+    function getAliases(entry) {
+        const raw = (entry.fields && entry.fields.ids) || '';
+        return raw.split(',').map(a => a.trim()).filter(Boolean);
+    }
+
+    /**
+     * Banner on the list view counting entries whose text may stop a LaTeX build
+     */
+    function updateDbBanner() {
+        if (!elements.dbBanner) return;
+        const count = state.entries.filter(entry =>
+            findLatexIssues(entry.fields).some(issue => issue.severity === 'error')).length;
+        if (count === 0) {
+            elements.dbBanner.style.display = 'none';
+            elements.dbBanner.innerHTML = '';
+            return;
+        }
+        elements.dbBanner.innerHTML = `${count} ${count === 1 ? 'entry has' : 'entries have'} characters that may not compile in LaTeX.` +
+            ' <button id="btn-banner-review" class="btn btn-small btn-secondary">Review</button>';
+        elements.dbBanner.style.display = 'block';
+        elements.dbBanner.querySelector('#btn-banner-review').addEventListener('click', () => elements.btnValidate.click());
+    }
+
+    function showToolModal(title, html) {
+        elements.toolTitle.textContent = title;
+        elements.toolBody.innerHTML = html;
+        elements.modalTool.classList.add('active');
+    }
+
+    function downloadText(filename, text) {
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function readFileText(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error('Could not read the file'));
+            reader.readAsText(file);
+        });
+    }
 
     // ==================== Utility Functions ====================
     
@@ -698,6 +847,7 @@
             state.entries = result.entries || [];
             filterAndSortEntries();
             renderEntries();
+            updateDbBanner();
         } catch (error) {
             console.error('Failed to load entries:', error);
             elements.entriesBody.innerHTML = `
@@ -719,6 +869,7 @@
             entries = entries.filter(entry => {
                 const searchable = [
                     entry.citekey,
+                    entry.fields.ids || '',
                     entry.fields.author || '',
                     entry.fields.title || '',
                     entry.fields.journal || '',
@@ -774,7 +925,7 @@
 
         if (pageEntries.length === 0) {
             elements.entriesBody.innerHTML = `
-                <tr><td colspan="5" class="empty-state">
+                <tr><td colspan="6" class="empty-state">
                     ${state.entries.length === 0 ? 'No entries yet. Add your first entry!' : 'No entries match your search.'}
                 </td></tr>
             `;
@@ -796,13 +947,24 @@
                     titleHtml = `<span title="${titleFull}">${titleText}</span>`;
                 }
                 
+                // When the search matched a former key, say so under the current key
+                let aliasNote = '';
+                if (state.searchQuery) {
+                    const q = state.searchQuery.toLowerCase();
+                    const hit = getAliases(entry).find(a => a.toLowerCase().includes(q));
+                    if (hit && !entry.citekey.toLowerCase().includes(q)) {
+                        aliasNote = `<span class="alias-note">formerly ${escapeHtml(hit)}</span>`;
+                    }
+                }
+
                 return `
                 <tr data-citekey="${escapeHtml(entry.citekey)}">
-                    <td class="cell-citekey clickable" title="${escapeHtml(entry.citekey)}">${escapeHtml(entry.citekey)}</td>
+                    <td class="cell-citekey clickable" title="${escapeHtml(entry.citekey)}">${escapeHtml(entry.citekey)}${aliasNote}</td>
                     <td class="cell-authors" title="${escapeHtml(entry.fields.author || '')}">${entry.fields.author ? escapeHtml(truncate(entry.fields.author, 40)) : '<span class="field-empty">—</span>'}</td>
                     <td class="cell-title">${entry.fields.title ? titleHtml : '<span class="field-empty">—</span>'}</td>
                     <td class="cell-year">${entry.fields.year ? escapeHtml(entry.fields.year) : '<span class="field-empty">—</span>'}</td>
                     <td class="cell-type">${escapeHtml(entry.type)}</td>
+                    <td class="cell-actions"><button class="btn btn-small btn-secondary btn-edit-row" title="Edit this entry">Edit</button></td>
                 </tr>
             `}).join('');
         }
@@ -825,6 +987,7 @@
     
     function showEntryForm(entry = null, fromLookup = false) {
         state.editingCitekey = entry ? entry.citekey : null;
+        state.acknowledgedIssues = null;
         
         elements.formTitle.textContent = entry ? 'Edit Entry' : 'Add New Entry';
         
@@ -886,6 +1049,43 @@
         return { type, citekey, fields };
     }
 
+    /**
+     * Show LaTeX problems in the entry form, with a button that applies the suggested fixes
+     */
+    function showLatexWarning(problems) {
+        const fieldToElement = {};
+        Object.entries(formFields).forEach(([elementId, fieldName]) => { fieldToElement[fieldName] = elementId; });
+        const fixable = problems.filter(p => p.fixed !== p.original && fieldToElement[p.field]);
+        const manual = problems.filter(p => p.needsManualFix.length > 0);
+
+        let html = '<strong>This entry has text that may not compile in LaTeX:</strong><ul>';
+        for (const p of problems) {
+            for (const message of p.messages) html += '<li>' + escapeHtml(message) + '</li>';
+        }
+        html += '</ul>';
+        if (manual.length > 0) {
+            html += '<p>No replacement is known for: ' + escapeHtml(manual.map(p => p.needsManualFix.join(', ')).join(', ')) + '. Please correct these by hand.</p>';
+        }
+        if (fixable.length > 0) {
+            html += '<button type="button" id="btn-apply-latex-fixes" class="btn btn-small btn-primary">Apply suggested fixes</button>';
+        }
+        html += '<span>Click <em>Save Entry</em> again to save it as it is.</span>';
+
+        elements.formStatus.className = 'status warning';
+        elements.formStatus.innerHTML = html;
+
+        const btn = document.getElementById('btn-apply-latex-fixes');
+        if (btn) {
+            btn.addEventListener('click', () => {
+                for (const p of fixable) {
+                    document.getElementById(fieldToElement[p.field]).value = p.fixed;
+                }
+                state.acknowledgedIssues = null;
+                setStatus(elements.formStatus, 'Suggested fixes applied. Review the fields, then save.', 'success');
+            });
+        }
+    }
+
     async function saveEntry() {
         const entry = getFormData();
         
@@ -897,13 +1097,25 @@
             return;
         }
         
+        // Warn before saving text that may stop a LaTeX build. Saving again without
+        // changing anything saves it as it is.
+        const latexProblems = findLatexIssues(entry.fields).filter(issue => issue.severity === 'error');
+        const signature = JSON.stringify(latexProblems.map(issue => [issue.field, issue.original]));
+        if (latexProblems.length > 0 && state.acknowledgedIssues !== signature) {
+            state.acknowledgedIssues = signature;
+            showLatexWarning(latexProblems);
+            return;
+        }
+        state.acknowledgedIssues = null;
+        
         showLoading();
         setStatus(elements.formStatus, 'Saving...', 'loading');
         
         try {
             const data = { 
                 entry,
-                cleanTitle: elements.entryCleanTitle.checked
+                cleanTitle: elements.entryCleanTitle.checked,
+                aliasesEdited: true // the form shows the aliases, so what it sends is authoritative
             };
             if (state.editingCitekey) {
                 data.originalCitekey = state.editingCitekey;
@@ -2807,6 +3019,162 @@
             alert(message);
         });
         
+        // Compare a .bib file with the database (changes nothing)
+        elements.btnCompare.addEventListener('click', () => {
+            elements.toolsMenu.classList.remove('show');
+            elements.compareFile.value = '';
+            elements.compareFile.click();
+        });
+
+        elements.compareFile.addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            showLoading();
+            try {
+                const bibtex = await readFileText(file);
+                const d = await apiCall('diff', { bibtex });
+                let html = '';
+                if (d.inSync) {
+                    html += `<p class="success">${escapeHtml(file.name)} matches the database: all ${d.databaseCount} entries are identical.</p>`;
+                } else {
+                    html += `<p class="warning">${escapeHtml(file.name)} is not in sync with the database.</p>`;
+                }
+                html += `<p>Database: ${d.databaseCount} entries. File: ${d.otherCount} entries. Identical: ${d.identicalCount}.</p>`;
+                html += '<div class="tool-scroll">';
+                if (d.different.length > 0) {
+                    html += `<h4>Entries that differ (${d.different.length})</h4><ul>`;
+                    for (const item of d.different) {
+                        html += `<li><code>${escapeHtml(item.citekey)}</code>: ${escapeHtml(item.fields.map(f => f.field).join(', '))}</li>`;
+                    }
+                    html += '</ul>';
+                }
+                if (d.onlyInOther.length > 0) {
+                    html += `<h4>Only in the file (${d.onlyInOther.length})</h4><ul>`;
+                    for (const item of d.onlyInOther) {
+                        const where = item.inDatabaseAs
+                            ? ` &mdash; in the database as <code>${escapeHtml(item.inDatabaseAs.citekey)}</code> (matched by ${escapeHtml(item.inDatabaseAs.matchType)})`
+                            : ' &mdash; not in the database';
+                        html += `<li><code>${escapeHtml(item.citekey)}</code>${where}</li>`;
+                    }
+                    html += '</ul>';
+                }
+                if (d.onlyInDatabase.length > 0) {
+                    html += `<h4>Only in the database (${d.onlyInDatabase.length})</h4>`;
+                    html += '<p>' + d.onlyInDatabase.map(k => `<code>${escapeHtml(k)}</code>`).join(', ') + '</p>';
+                }
+                html += '</div>';
+                if (!d.inSync) {
+                    html += '<p class="hint">To bring the file up to date, make any needed changes here, then use Download .bib and replace the file.</p>';
+                }
+                showToolModal('Compare .bib', html);
+            } catch (error) {
+                if (error.message !== 'Session locked') alert('Compare failed: ' + error.message);
+            } finally {
+                hideLoading();
+            }
+        });
+
+        // Export only the entries a manuscript cites
+        elements.btnExportSubset.addEventListener('click', () => {
+            elements.toolsMenu.classList.remove('show');
+            showToolModal('Export Cited Subset',
+                '<p>Choose a LaTeX <code>.aux</code> file, or paste citation keys, to download only the entries a manuscript cites.</p>' +
+                '<p><button id="btn-subset-choose" class="btn btn-primary">Choose .aux File</button></p>' +
+                '<p><textarea id="subset-keys" rows="4" style="width:100%" placeholder="Or paste keys separated by commas, spaces or new lines"></textarea></p>' +
+                '<p><button id="btn-subset-keys" class="btn btn-secondary">Export Pasted Keys</button></p>' +
+                '<div id="subset-result"></div>');
+            document.getElementById('btn-subset-choose').addEventListener('click', () => {
+                elements.subsetFile.value = '';
+                elements.subsetFile.click();
+            });
+            document.getElementById('btn-subset-keys').addEventListener('click', () => {
+                exportSubset({ keys: document.getElementById('subset-keys').value }, 'refs-cited.bib');
+            });
+        });
+
+        elements.subsetFile.addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            try {
+                const aux = await readFileText(file);
+                await exportSubset({ aux }, file.name.replace(/\.[^.]+$/, '') + '.bib');
+            } catch (error) {
+                alert('Export failed: ' + error.message);
+            }
+        });
+
+        async function exportSubset(data, filename) {
+            const target = document.getElementById('subset-result');
+            showLoading();
+            try {
+                const d = await apiCall('export_subset', data);
+                let html = `<p class="${d.missing.length ? 'warning' : 'success'}">Found ${d.found} of ${d.requested} cited keys.</p>`;
+                if (d.renamed.length > 0) {
+                    html += `<h4>Cited by a former key (${d.renamed.length})</h4><p class="hint">The entry is exported under its current key; update the citation in the manuscript.</p><ul>`;
+                    for (const r of d.renamed) {
+                        html += `<li><code>${escapeHtml(r.cited)}</code> is now <code>${escapeHtml(r.current)}</code></li>`;
+                    }
+                    html += '</ul>';
+                }
+                if (d.missing.length > 0) {
+                    html += `<h4>Not in the database (${d.missing.length})</h4><p>` +
+                        d.missing.map(k => `<code>${escapeHtml(k)}</code>`).join(', ') + '</p>';
+                }
+                if (target) target.innerHTML = html;
+                if (d.found > 0) downloadText(filename, d.bibtex);
+            } catch (error) {
+                if (target) target.innerHTML = `<p class="warning">${escapeHtml(error.message)}</p>`;
+            } finally {
+                hideLoading();
+            }
+        }
+
+        // Change log
+        elements.btnChangelog.addEventListener('click', async () => {
+            elements.toolsMenu.classList.remove('show');
+            showLoading();
+            try {
+                const d = await apiCall('changelog', { limit: 300 });
+                let html;
+                if (d.records.length === 0) {
+                    html = '<p>No changes have been recorded yet. Changes are logged from now on.</p>';
+                } else {
+                    html = '<div class="tool-scroll"><table><thead><tr><th>When (UTC)</th><th>Who</th><th>Change</th></tr></thead><tbody>';
+                    for (const r of d.records) {
+                        let what = escapeHtml(r.action);
+                        if (r.action === 'rename') {
+                            what = `renamed <code>${escapeHtml(r.oldCitekey)}</code> to <code>${escapeHtml(r.citekey)}</code>`;
+                        } else if (r.action === 'update') {
+                            what = `updated <code>${escapeHtml(r.citekey)}</code>` + (r.fields ? ` (${escapeHtml(r.fields.join(', '))})` : '');
+                        } else if (r.action === 'add') {
+                            what = `added <code>${escapeHtml(r.citekey)}</code>`;
+                        } else if (r.action === 'delete') {
+                            what = `deleted <code>${escapeHtml(r.citekey)}</code>`;
+                        } else if (r.action === 'import') {
+                            what = `imported ${r.count} entries`;
+                        } else if (r.action === 'deduplicate_rekey') {
+                            what = `rekeyed ${r.rekeyed} entries, removed ${r.duplicatesRemoved} duplicates`;
+                        } else if (r.count !== undefined) {
+                            what = `${escapeHtml(r.action.replace(/_/g, ' '))} (${r.count})`;
+                        } else if (r.citekey) {
+                            what = `${escapeHtml(r.action.replace(/_/g, ' '))} <code>${escapeHtml(r.citekey)}</code>`;
+                        }
+                        html += `<tr><td>${escapeHtml((r.time || '').replace('T', ' ').replace('Z', ''))}</td><td>${escapeHtml(r.user || '')}</td><td>${what}</td></tr>`;
+                    }
+                    html += '</tbody></table></div>';
+                }
+                showToolModal('Change Log', html);
+            } catch (error) {
+                if (error.message !== 'Session locked') alert('Could not load the change log: ' + error.message);
+            } finally {
+                hideLoading();
+            }
+        });
+
+        elements.btnToolClose.addEventListener('click', () => {
+            elements.modalTool.classList.remove('active');
+        });
+
         // Validate entries
         elements.btnValidate.addEventListener('click', async () => {
             elements.toolsMenu.classList.remove('show');
@@ -2886,33 +3254,20 @@
                     }
                 }
                 
-                // Check for unescaped special LaTeX characters
+                // Check for text that breaks or mis-renders in LaTeX
                 const latexFieldFixes = [];
-                for (const [field, value] of Object.entries(fields)) {
-                    if (typeof value !== 'string') continue;
-                    
-                    // Check for unescaped & (not preceded by \, not part of HTML entities)
-                    if (/(?<!\\)&(?!amp;|lt;|gt;|nbsp;|quot;)/.test(value)) {
-                        const fixed = value.replace(/(?<!\\)&(?!amp;|lt;|gt;|nbsp;|quot;)/g, '\\&');
-                        entryIssues.push(`Unescaped '&' in ${field}`);
-                        latexFieldFixes.push({ field, original: value, fixed });
+                for (const issue of findLatexIssues(fields)) {
+                    for (const message of issue.messages) {
+                        entryIssues.push(message);
                     }
-                    
-                    // Check for unescaped % (comment character in LaTeX)
-                    if (/(?<!\\)%/.test(value)) {
-                        const fixed = value.replace(/(?<!\\)%/g, '\\%');
-                        entryIssues.push(`Unescaped '%' in ${field}`);
-                        latexFieldFixes.push({ field, original: value, fixed });
+                    if (issue.needsManualFix.length > 0) {
+                        entryIssues.push(`No replacement known for ${issue.needsManualFix.join(', ')} in ${issue.field}; correct by hand`);
                     }
-                    
-                    // Check for unescaped # (outside of BibTeX string context)
-                    if (/(?<!\\)#/.test(value)) {
-                        const fixed = value.replace(/(?<!\\)#/g, '\\#');
-                        entryIssues.push(`Unescaped '#' in ${field}`);
-                        latexFieldFixes.push({ field, original: value, fixed });
+                    if (issue.fixed !== issue.original) {
+                        latexFieldFixes.push({ field: issue.field, original: issue.original, fixed: issue.fixed });
                     }
                 }
-                
+
                 if (entryIssues.length > 0) {
                     issues.push({ 
                         citekey, 
@@ -3837,7 +4192,7 @@
             
             const citekey = row.dataset.citekey;
             
-            if (e.target.classList.contains('cell-citekey')) {
+            if (e.target.closest('.cell-citekey') || e.target.closest('.btn-edit-row')) {
                 const entry = state.entries.find(en => en.citekey === citekey);
                 if (entry) {
                     showEntryForm(entry);

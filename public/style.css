@@ -1301,3 +1301,83 @@ body[data-entry-type="unpublished"] .field-unpublished {
         align-items: center;
     }
 }
+
+/* Database status banner, row actions, tool results */
+.db-banner {
+    padding: 0.6rem 1rem;
+    margin-bottom: 1rem;
+    border: 1px solid var(--warning-color);
+    border-radius: var(--border-radius);
+    color: var(--warning-color);
+    font-size: 0.875rem;
+}
+
+.db-banner button {
+    margin-left: 0.75rem;
+}
+
+.status.warning {
+    border: 1px solid var(--warning-color);
+    color: var(--warning-color);
+}
+
+.status.warning ul {
+    margin: 0.5rem 0 0.5rem 1.25rem;
+}
+
+.status.warning button {
+    margin-right: 0.5rem;
+}
+
+th.col-actions,
+td.cell-actions {
+    width: 1%;
+    white-space: nowrap;
+    text-align: right;
+}
+
+.alias-note {
+    display: block;
+    font-size: 0.75rem;
+    opacity: 0.7;
+}
+
+.modal-tool {
+    max-width: 760px;
+}
+
+.modal-tool h4 {
+    margin: 1rem 0 0.4rem;
+}
+
+.modal-tool ul {
+    margin-left: 1.25rem;
+}
+
+.modal-tool li {
+    margin-bottom: 0.25rem;
+    word-break: break-word;
+}
+
+.modal-tool code {
+    font-size: 0.85em;
+}
+
+.modal-tool table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+}
+
+.modal-tool td,
+.modal-tool th {
+    text-align: left;
+    padding: 0.3rem 0.5rem;
+    border-bottom: 1px solid var(--border-color);
+    vertical-align: top;
+}
+
+.tool-scroll {
+    max-height: 55vh;
+    overflow-y: auto;
+}

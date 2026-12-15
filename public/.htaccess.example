@@ -12,10 +12,23 @@ AuthName "BibTeX Manager"
 AuthUserFile /home/yourusername/public_html/biblio/.htpasswd
 Require valid-user
 
-# Deny access to .htpasswd and backup files
-<FilesMatch "^\.ht|\.bak$">
+# Deny direct access to dot files (.htpasswd, .session_lock, .changelog.jsonl, .api_token)
+# and backup files
+<FilesMatch "^\.|\.bak$|\.tmp$">
     Require all denied
 </FilesMatch>
+
+# OPTIONAL: read-only API token (see README, "Optional read-only token").
+# Leave this commented out unless you have created a .api_token file.
+# It lets a request that carries an X-Biblio-Token header reach api.php, and nothing else,
+# without Basic Auth; api.php then checks the token and allows only read-only actions.
+# <Files "api.php">
+#     SetEnvIf X-Biblio-Token ".+" BIBLIO_TOKEN_PRESENT
+#     <RequireAny>
+#         Require valid-user
+#         Require env BIBLIO_TOKEN_PRESENT
+#     </RequireAny>
+# </Files>
 
 # PHP settings (adjust as needed)
 <IfModule mod_php.c>

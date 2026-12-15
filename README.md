@@ -10,6 +10,11 @@ A lightweight, self-hosted web app for managing BibTeX references. Built for sma
 - **Import/Export** — Merge existing .bib files with duplicate detection; download anytime
 - **Single-User Session Lock** — Prevents concurrent editing conflicts; auto-expires after 30 min
 - **Bulk Operations** — Refresh all DOIs, clean all titles
+- **Sync Check** — Compare any `.bib` file with the database to see what is missing, extra, or different
+- **Cited Subset Export** — Download only the entries a manuscript cites, from its `.aux` file or a list of keys
+- **Key Aliases** — A renamed entry remembers its former keys, so older manuscripts can still be matched
+- **LaTeX Checks on Save** — Warns about characters that will not compile, with suggested replacements
+- **Change Log** — Who added, changed, renamed, or deleted which entry, and when
 
 ## Tech Stack
 
@@ -45,7 +50,10 @@ No database setup, no SSH access, no composer install required.
 | Action | How |
 |--------|-----|
 | Add entry | "Add by DOI", "Add by arXiv", or "Add Manually" |
-| Edit/Delete | Click any row in the table |
+| Edit/Delete | Click a row's **Edit** button or its citekey |
+| Check a manuscript's .bib | Tools → Compare .bib (Sync Check) |
+| Export cited entries only | Tools → Export Cited Subset |
+| See recent changes | Tools → Change Log |
 | Bulk refresh | Tools → Refresh from DOIs |
 | Clean titles | Tools → Clean Titles |
 | Import | Tools → Import .bib |
@@ -63,6 +71,57 @@ No database setup, no SSH access, no composer install required.
 
 **Citation key format:** Auto-generated as `journalabbr_volume_page_year`
 
+## Keeping Manuscripts in Sync
+
+The database is the single source of truth. Do not edit a manuscript's copy of the `.bib` file directly:
+make every addition and correction here, then download the file again and replace the manuscript's copy.
+
+- **Compare .bib** reports entries only in the file, only in the database, and entries whose fields differ.
+  An entry that is in the file under a different key is matched by former key, DOI, or title.
+- **Former keys (aliases).** When a citekey changes, by hand or through Deduplicate & Rekey, the old key is
+  kept in the entry's `ids` field. Search, import, compare, and subset export all recognize former keys.
+  Biber reads `ids` natively, so a manuscript citing an old key still resolves; BibTeX ignores the field.
+- **LaTeX checks.** Saving an entry warns about unescaped `&`, `%`, `#` and about Unicode symbols, Greek
+  letters, and private-use characters that pdfLaTeX cannot typeset, and offers replacements. Accented
+  Latin letters are accepted. A banner on the main page counts the entries that still have such characters.
+
+## Scripted Access (API)
+
+All requests go to `api.php`. The actions below only read the database; they need no `session_id` and do
+not take the single-user session lock. Send JSON with `Content-Type: application/json`.
+
+| Action | Input | Returns |
+|--------|-------|---------|
+| `find` | any of `doi`, `citekey` (matches former keys), `author`, `title`, `year`, `q` (free text), `limit` | matching entries, each with `matchedBy` and `aliases` |
+| `status` | — | entry count, SHA-256 and modification time of the file, number of entries with LaTeX problems |
+| `diff` | `bibtex` (text) or a `file` upload | `inSync`, `onlyInDatabase`, `onlyInOther`, `different` |
+| `export_subset` | `keys` (list or text), or `aux` (text) or a `file` upload | `bibtex`, `missing`, `renamed` |
+| `changelog` | `limit`, `since` (ISO time) | change records, newest first |
+| `validate_entry` | `entry` | LaTeX issues with suggested fixes |
+| `validate_bibtex` | — | LaTeX issues for every entry |
+
+`GET api.php?action=download` returns the whole file. Its SHA-256 equals the one `status` reports, so
+`shasum -a 256 refs.bib` on a local copy shows whether that copy is current.
+
+```bash
+curl -u USER -H 'Content-Type: application/json' -d '{"action":"find","doi":"10.1016/0009-2614(85)80446-2"}' https://yourdomain.com/api.php
+```
+
+### Optional read-only token
+
+By default the API is reached with the same HTTP Basic Auth login as the site. For scripts that should
+not hold that password, a read-only token can be enabled. It is **off unless you set it up**:
+
+1. Put a long random string (24 characters or more) in a file named `.api_token` next to `api.php`:
+   `openssl rand -hex 32 > .api_token`
+2. Enable the token block in `.htaccess` (see `.htaccess.example`), which lets requests that carry an
+   `X-Biblio-Token` header reach `api.php`, and only `api.php`, without Basic Auth.
+3. Send the token in that header: `curl -H "X-Biblio-Token: $TOKEN" ...`
+
+A request with a token can download the file and use the read-only actions above. It can never add,
+change, or delete entries. Anyone who holds the token can read the whole bibliography, so treat it like
+a password, and delete `.api_token` to turn the feature off.
+
 ## Local Development
 
 Requires PHP 8.0+. Auth is bypassed when running locally.
@@ -77,6 +136,7 @@ Then open http://localhost:8000
 
 - Single-user access (session lock prevents conflicts, but no real-time collaboration)
 - Metadata-only (no PDF attachments)
+- The entry form keeps only the fields it shows; saving an edit drops others (for example `issn`, `month`)
 - Upstream data quality varies—manual review recommended for critical entries
 
 ## Development

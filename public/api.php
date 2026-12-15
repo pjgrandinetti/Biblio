@@ -4,6 +4,8 @@
  * 
  * Single PHP file handling all server-side operations via JSON API.
  * Endpoints: list, save, delete, import, download
+ * Read-only endpoints (no session lock): find, status, diff, export_subset, changelog,
+ *   validate_entry, validate_bibtex
  */
 
 header('Content-Type: application/json; charset=utf-8');
@@ -14,6 +16,9 @@ define('BIB_FILE', __DIR__ . '/refs.bib');
 define('BACKUP_FILE', __DIR__ . '/refs.bib.bak');
 define('SESSION_LOCK_FILE', __DIR__ . '/.session_lock');
 define('SESSION_LOCK_TIMEOUT', 5 * 60); // 5 minutes in seconds
+define('CHANGELOG_FILE', __DIR__ . '/.changelog.jsonl');
+define('API_TOKEN_FILE', __DIR__ . '/.api_token');
+define('READ_ONLY_ACTIONS', ['find', 'status', 'diff', 'export_subset', 'changelog', 'validate_entry', 'validate_bibtex']);
 
 /**
  * BibTeX Parser Class
@@ -1309,6 +1314,579 @@ function findEntryByDoi(array $entries, string $doi): ?int {
 }
 
 /**
+ * ==================== Aliases, Search, Diff, Validation, Change Log ====================
+ * Helpers for the read-only API actions (find, status, diff, export_subset, changelog),
+ * for citekey aliases stored in the "ids" field, and for the change log.
+ */
+
+/**
+ * Normalize a DOI for comparison (lowercase, no resolver prefix)
+ */
+function normalizeDoi(string $doi): string {
+    $doi = strtolower(trim($doi));
+    return preg_replace('/^(https?:\/\/(dx\.)?doi\.org\/|doi:\s*)/', '', $doi);
+}
+
+/**
+ * Citekey aliases (former keys) of an entry, stored as a comma-separated "ids" field.
+ * Biber reads "ids" natively; BibTeX ignores it.
+ */
+function getAliases(array $entry): array {
+    $raw = $entry['fields']['ids'] ?? '';
+    if (!is_string($raw) || trim($raw) === '') {
+        return [];
+    }
+    $aliases = array_filter(array_map('trim', explode(',', $raw)), fn($a) => $a !== '');
+    return array_values(array_unique($aliases));
+}
+
+/**
+ * Record former citekeys on an entry, skipping its own key and repeats
+ */
+function addAliases(array &$entry, array $oldKeys): void {
+    $aliases = getAliases($entry);
+    foreach ($oldKeys as $old) {
+        $old = trim((string)$old);
+        if ($old !== '' && $old !== $entry['citekey'] && !in_array($old, $aliases, true)) {
+            $aliases[] = $old;
+        }
+    }
+    $aliases = array_values(array_filter($aliases, fn($a) => $a !== $entry['citekey']));
+    if (empty($aliases)) {
+        unset($entry['fields']['ids']);
+    } else {
+        $entry['fields']['ids'] = implode(', ', $aliases);
+    }
+}
+
+/**
+ * Find the entry that lists $key among its aliases
+ */
+function findEntryByAlias(array $entries, string $key): ?int {
+    foreach ($entries as $index => $entry) {
+        if (in_array($key, getAliases($entry), true)) {
+            return $index;
+        }
+    }
+    return null;
+}
+
+/**
+ * Resolve a key to an entry index, by citekey first and then by alias
+ */
+function resolveKey(array $entries, string $key): ?array {
+    $index = findEntry($entries, $key);
+    if ($index !== null) {
+        return ['index' => $index, 'via' => 'citekey'];
+    }
+    $index = findEntryByAlias($entries, $key);
+    if ($index !== null) {
+        return ['index' => $index, 'via' => 'alias'];
+    }
+    return null;
+}
+
+/**
+ * Unicode characters that pdfLaTeX commonly cannot typeset from a .bib file,
+ * with a suggested LaTeX replacement.
+ */
+function unicodeLatexMap(): array {
+    static $map = null;
+    if ($map !== null) {
+        return $map;
+    }
+    $map = [
+        "\u{2264}" => '$\\leq$', "\u{2265}" => '$\\geq$', "\u{00D7}" => '$\\times$', "\u{00F7}" => '$\\div$',
+        "\u{00B1}" => '$\\pm$', "\u{00B7}" => '$\\cdot$', "\u{22C5}" => '$\\cdot$', "\u{00B0}" => '$^\\circ$',
+        "\u{2212}" => '$-$', "\u{2013}" => '--', "\u{2014}" => '---', "\u{2010}" => '-', "\u{2011}" => '-',
+        "\u{2019}" => "'", "\u{2018}" => '`', "\u{201C}" => '``', "\u{201D}" => "''", "\u{2026}" => '\\ldots{}',
+        "\u{2192}" => '$\\rightarrow$', "\u{2190}" => '$\\leftarrow$', "\u{2194}" => '$\\leftrightarrow$',
+        "\u{2248}" => '$\\approx$', "\u{223C}" => '$\\sim$', "\u{221E}" => '$\\infty$', "\u{2032}" => "$'$", "\u{2033}" => "$''$",
+        "\u{00B5}" => '$\\mu$', "\u{00B2}" => '$^2$', "\u{00B3}" => '$^3$', "\u{00B9}" => '$^1$',
+        "\u{00A0}" => '~', "\u{2009}" => '\\,', "\u{202F}" => '\\,', "\u{200B}" => '', "\u{FEFF}" => '', "\u{00AD}" => '',
+        "\u{03B1}" => '$\\alpha$', "\u{03B2}" => '$\\beta$', "\u{03B3}" => '$\\gamma$', "\u{03B4}" => '$\\delta$',
+        "\u{03B5}" => '$\\epsilon$', "\u{03B6}" => '$\\zeta$', "\u{03B7}" => '$\\eta$', "\u{03B8}" => '$\\theta$',
+        "\u{03BA}" => '$\\kappa$', "\u{03BB}" => '$\\lambda$', "\u{03BC}" => '$\\mu$', "\u{03BD}" => '$\\nu$',
+        "\u{03C0}" => '$\\pi$', "\u{03C1}" => '$\\rho$', "\u{03C3}" => '$\\sigma$', "\u{03C4}" => '$\\tau$',
+        "\u{03C6}" => '$\\phi$', "\u{03C7}" => '$\\chi$', "\u{03C8}" => '$\\psi$', "\u{03C9}" => '$\\omega$',
+        "\u{0393}" => '$\\Gamma$', "\u{0394}" => '$\\Delta$', "\u{0398}" => '$\\Theta$', "\u{039B}" => '$\\Lambda$',
+        "\u{03A0}" => '$\\Pi$', "\u{03A3}" => '$\\Sigma$', "\u{03A6}" => '$\\Phi$', "\u{03A8}" => '$\\Psi$', "\u{03A9}" => '$\\Omega$',
+    ];
+    $digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    foreach ($digits as $n => $d) {
+        $map[mb_chr(0x2080 + $n, 'UTF-8')] = '$_' . $d . '$';
+        if ($n === 0 || $n >= 4) {
+            $map[mb_chr(0x2070 + $n, 'UTF-8')] = '$^' . $d . '$';
+        }
+    }
+    return $map;
+}
+
+/**
+ * Check an entry's fields for text that breaks or mis-renders in LaTeX.
+ * Returns a list of issues: field, type, severity, message, and (when one is known) a suggested fix.
+ * severity "error": likely to stop or corrupt a LaTeX build (unescaped & % #, symbols, Greek, private-use).
+ * severity "style": typographic characters that compile but are better written in LaTeX (dashes, curly quotes).
+ * Accented Latin letters are accepted. Link-like fields are not checked.
+ */
+function findLatexIssues(array $fields): array {
+    $issues = [];
+    $skip = ['url', 'doi', 'eprint', 'file', 'ids'];
+    $map = unicodeLatexMap();
+
+    foreach ($fields as $field => $value) {
+        if (!is_string($value) || in_array(strtolower((string)$field), $skip, true)) {
+            continue;
+        }
+        if (!mb_check_encoding($value, 'UTF-8')) {
+            $issues[] = ['field' => $field, 'type' => 'invalid_utf8', 'message' => "Invalid UTF-8 in {$field}"];
+            continue;
+        }
+
+        $fixed = $value;
+        $escapes = [
+            'unescaped_ampersand' => ['&', '/(?<!\\\\)&(?!amp;|lt;|gt;|nbsp;|quot;)/', '\\&'],
+            'unescaped_percent' => ['%', '/(?<!\\\\)%/', '\\%'],
+            'unescaped_hash' => ['#', '/(?<!\\\\)#/', '\\#'],
+        ];
+        $messages = [];
+        $severity = 'style';
+        foreach ($escapes as $type => [$char, $pattern, $replacement]) {
+            if (preg_match($pattern, $fixed)) {
+                $severity = 'error';
+                $messages[] = "Unescaped '{$char}' in {$field}";
+                $fixed = preg_replace($pattern, addcslashes($replacement, '\\'), $fixed);
+            }
+        }
+
+        // Characters outside ASCII and accented Latin letters
+        $unfixable = [];
+        if (preg_match_all('/[^\x{0000}-\x{007F}\x{00C0}-\x{00D6}\x{00D8}-\x{00F6}\x{00F8}-\x{024F}]/u', $value, $m)) {
+            $described = [];
+            $hard = false;
+            foreach (array_unique($m[0]) as $ch) {
+                $ord = mb_ord($ch, 'UTF-8');
+                $code = sprintf('U+%04X', $ord);
+                // Latin-1 symbols, dashes, curly quotes and the ellipsis compile with pdfLaTeX
+                $compiles = ($ord >= 0x00A0 && $ord <= 0x00BF) || $ord === 0x00D7 || $ord === 0x00F7
+                    || in_array($ord, [0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026], true);
+                if (!$compiles) {
+                    $hard = true;
+                }
+                $printable = preg_match('/[\p{C}\p{Z}]/u', $ch) ? '' : "\"{$ch}\" ";
+                $described[] = $printable . $code;
+                if (!array_key_exists($ch, $map)) {
+                    $unfixable[] = $code;
+                }
+            }
+            if ($hard) {
+                $severity = 'error';
+                $messages[] = "Characters that may not compile in LaTeX in {$field}: " . implode(', ', $described);
+            } else {
+                $messages[] = "Typographic characters better written in LaTeX in {$field}: " . implode(', ', $described);
+            }
+            $fixed = strtr($fixed, $map);
+        }
+
+        if (!empty($messages)) {
+            $issue = ['field' => $field, 'type' => 'latex', 'severity' => $severity, 'message' => implode('; ', $messages), 'value' => $value];
+            if ($fixed !== $value) {
+                $issue['fix'] = $fixed;
+            }
+            if (!empty($unfixable)) {
+                $issue['needsManualFix'] = $unfixable;
+            }
+            $issues[] = $issue;
+        }
+    }
+    return $issues;
+}
+
+/**
+ * Who is making this request, for the change log
+ */
+function currentUser(): string {
+    if (!empty($GLOBALS['BIBLIO_TOKEN_AUTH'])) {
+        return 'api-token';
+    }
+    return $_SERVER['PHP_AUTH_USER'] ?? $_SERVER['REMOTE_USER'] ?? $_SERVER['REDIRECT_REMOTE_USER'] ?? 'local';
+}
+
+/**
+ * Append one record to the change log (one JSON object per line). Never fails a request.
+ */
+function logChange(string $action, array $details = []): void {
+    $record = array_merge([
+        'time' => gmdate('Y-m-d\TH:i:s\Z'),
+        'user' => currentUser(),
+        'action' => $action,
+    ], $details);
+    @file_put_contents(CHANGELOG_FILE, json_encode($record, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n", FILE_APPEND | LOCK_EX);
+}
+
+/**
+ * Read the change log, newest first, optionally only records after an ISO time
+ */
+function readChangeLog(int $limit = 200, string $since = ''): array {
+    if (!file_exists(CHANGELOG_FILE)) {
+        return [];
+    }
+    $lines = file(CHANGELOG_FILE, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+    $records = [];
+    for ($i = count($lines) - 1; $i >= 0 && count($records) < $limit; $i--) {
+        $record = json_decode($lines[$i], true);
+        if (!is_array($record)) {
+            continue;
+        }
+        if ($since !== '' && strcmp($record['time'] ?? '', $since) <= 0) {
+            break;
+        }
+        $records[] = $record;
+    }
+    return $records;
+}
+
+/**
+ * Fields compared when deciding whether two copies of an entry differ
+ */
+function normalizedEntryFields(array $entry): array {
+    $fields = [];
+    foreach ($entry['fields'] as $name => $value) {
+        $fields[strtolower((string)$name)] = trim(preg_replace('/\s+/', ' ', (string)$value));
+    }
+    ksort($fields);
+    return $fields;
+}
+
+/**
+ * Search entries. Criteria (all optional, combined with AND):
+ *   doi, citekey (matches aliases too), author, title, year, q (free text; every word must match)
+ */
+function searchEntries(array $entries, array $criteria, int $limit = 25): array {
+    $doi = isset($criteria['doi']) ? normalizeDoi((string)$criteria['doi']) : '';
+    $citekey = trim((string)($criteria['citekey'] ?? ''));
+    $author = strtolower(trim((string)($criteria['author'] ?? '')));
+    $title = trim((string)($criteria['title'] ?? ''));
+    $year = trim((string)($criteria['year'] ?? ''));
+    $words = preg_split('/\s+/', strtolower(trim((string)($criteria['q'] ?? ''))), -1, PREG_SPLIT_NO_EMPTY);
+    $titleNorm = $title !== '' ? normalizeTitle($title) : '';
+
+    if ($doi === '' && $citekey === '' && $author === '' && $title === '' && $year === '' && empty($words)) {
+        return [];
+    }
+
+    $results = [];
+    foreach ($entries as $entry) {
+        $fields = $entry['fields'];
+        $matchedBy = [];
+
+        if ($doi !== '') {
+            if (empty($fields['doi']) || normalizeDoi($fields['doi']) !== $doi) continue;
+            $matchedBy[] = 'doi';
+        }
+        if ($citekey !== '') {
+            if ($entry['citekey'] === $citekey) {
+                $matchedBy[] = 'citekey';
+            } elseif (in_array($citekey, getAliases($entry), true)) {
+                $matchedBy[] = 'alias';
+            } else {
+                continue;
+            }
+        }
+        if ($author !== '') {
+            if (strpos(strtolower($fields['author'] ?? ($fields['editor'] ?? '')), $author) === false) continue;
+            $matchedBy[] = 'author';
+        }
+        if ($year !== '') {
+            if (trim((string)($fields['year'] ?? '')) !== $year) continue;
+            $matchedBy[] = 'year';
+        }
+        if ($titleNorm !== '') {
+            if (strpos(normalizeTitle($fields['title'] ?? ''), $titleNorm) === false) continue;
+            $matchedBy[] = 'title';
+        }
+        if (!empty($words)) {
+            $haystack = strtolower(implode(' ', [
+                $entry['citekey'], $fields['ids'] ?? '', $fields['author'] ?? '', $fields['editor'] ?? '',
+                $fields['title'] ?? '', $fields['journal'] ?? '', $fields['booktitle'] ?? '',
+                $fields['year'] ?? '', $fields['doi'] ?? ''
+            ]));
+            foreach ($words as $word) {
+                if (strpos($haystack, $word) === false) continue 2;
+            }
+            $matchedBy[] = 'q';
+        }
+
+        $entry['matchedBy'] = $matchedBy;
+        $entry['aliases'] = getAliases($entry);
+        $results[] = $entry;
+        if (count($results) >= $limit) break;
+    }
+    return $results;
+}
+
+/**
+ * Compare the database with another .bib file (for example, a manuscript's copy).
+ */
+function diffBib(array $online, array $other): array {
+    $onlineByKey = [];
+    $aliasToKey = [];
+    $doiToKey = [];
+    $titleToKey = [];
+    foreach ($online as $entry) {
+        $onlineByKey[$entry['citekey']] = $entry;
+        foreach (getAliases($entry) as $alias) {
+            $aliasToKey[$alias] = $entry['citekey'];
+        }
+        if (!empty($entry['fields']['doi'])) {
+            $doiToKey[normalizeDoi($entry['fields']['doi'])] = $entry['citekey'];
+        }
+        if (!empty($entry['fields']['title'])) {
+            $t = normalizeTitle($entry['fields']['title']);
+            if (strlen($t) > 10) $titleToKey[$t] = $entry['citekey'];
+        }
+    }
+
+    $otherKeys = [];
+    $onlyOther = [];
+    $different = [];
+    $identical = 0;
+
+    foreach ($other as $entry) {
+        $key = $entry['citekey'];
+        $otherKeys[$key] = true;
+
+        if (isset($onlineByKey[$key])) {
+            $a = normalizedEntryFields($onlineByKey[$key]);
+            $b = normalizedEntryFields($entry);
+            unset($a['ids'], $b['ids']);
+            $changed = [];
+            foreach (array_unique(array_merge(array_keys($a), array_keys($b))) as $name) {
+                if (($a[$name] ?? null) !== ($b[$name] ?? null)) {
+                    $changed[] = ['field' => $name, 'database' => $a[$name] ?? null, 'other' => $b[$name] ?? null];
+                }
+            }
+            if (strtolower($onlineByKey[$key]['type']) !== strtolower($entry['type'])) {
+                $changed[] = ['field' => '(type)', 'database' => $onlineByKey[$key]['type'], 'other' => $entry['type']];
+            }
+            if (empty($changed)) {
+                $identical++;
+            } else {
+                $different[] = ['citekey' => $key, 'fields' => $changed];
+            }
+            continue;
+        }
+
+        // Not in the database under this key: is it there under another key?
+        $match = null;
+        if (isset($aliasToKey[$key])) {
+            $match = ['citekey' => $aliasToKey[$key], 'matchType' => 'alias'];
+        } elseif (!empty($entry['fields']['doi']) && isset($doiToKey[normalizeDoi($entry['fields']['doi'])])) {
+            $match = ['citekey' => $doiToKey[normalizeDoi($entry['fields']['doi'])], 'matchType' => 'doi'];
+        } elseif (!empty($entry['fields']['title'])) {
+            $t = normalizeTitle($entry['fields']['title']);
+            if (strlen($t) > 10 && isset($titleToKey[$t])) {
+                $match = ['citekey' => $titleToKey[$t], 'matchType' => 'title'];
+            }
+        }
+        $onlyOther[] = [
+            'citekey' => $key,
+            'title' => $entry['fields']['title'] ?? '',
+            'inDatabaseAs' => $match
+        ];
+    }
+
+    $onlyDatabase = [];
+    foreach ($online as $entry) {
+        if (!isset($otherKeys[$entry['citekey']])) {
+            $onlyDatabase[] = $entry['citekey'];
+        }
+    }
+
+    return [
+        'inSync' => empty($onlyDatabase) && empty($onlyOther) && empty($different),
+        'databaseCount' => count($online),
+        'otherCount' => count($other),
+        'identicalCount' => $identical,
+        'onlyInDatabase' => $onlyDatabase,
+        'onlyInOther' => $onlyOther,
+        'different' => $different
+    ];
+}
+
+/**
+ * Citation keys in a LaTeX .aux file (BibTeX \citation{...} and biber \abx@aux@cite{...}{...})
+ */
+function extractKeysFromAux(string $aux): array {
+    $keys = [];
+    if (preg_match_all('/\\\\citation\{([^}]*)\}/', $aux, $m)) {
+        foreach ($m[1] as $group) {
+            foreach (explode(',', $group) as $key) {
+                $keys[] = trim($key);
+            }
+        }
+    }
+    if (preg_match_all('/\\\\abx@aux@cite\{[^}]*\}\{([^}]*)\}/', $aux, $m)) {
+        foreach ($m[1] as $key) {
+            $keys[] = trim($key);
+        }
+    }
+    $keys = array_filter($keys, fn($k) => $k !== '' && $k !== '*');
+    return array_values(array_unique($keys));
+}
+
+/**
+ * Text of an uploaded file ("file") or of a JSON/form field, whichever is present
+ */
+function inputText(array $input, string $field): string {
+    if (isset($_FILES['file']) && $_FILES['file']['error'] === UPLOAD_ERR_OK) {
+        $content = file_get_contents($_FILES['file']['tmp_name']);
+        return $content === false ? '' : $content;
+    }
+    $value = $input[$field] ?? '';
+    return is_string($value) ? $value : '';
+}
+
+/**
+ * Read-only API token. Disabled unless the token file exists and is non-empty.
+ * Returns true when the request carries a valid token, false when it carries none.
+ * A request that carries a wrong token, or any token while none is configured, is refused.
+ */
+function authenticateToken(): bool {
+    $given = $_SERVER['HTTP_X_BIBLIO_TOKEN'] ?? '';
+    if ($given === '') {
+        return false;
+    }
+    $expected = file_exists(API_TOKEN_FILE) ? trim((string)@file_get_contents(API_TOKEN_FILE)) : '';
+    if (strlen($expected) < 24 || !hash_equals($expected, $given)) {
+        errorResponse('Invalid API token', 401);
+    }
+    return true;
+}
+
+/**
+ * Handle the actions that only read the database. These need no session lock.
+ */
+function handleReadOnlyAction(string $action, array $input): void {
+    switch ($action) {
+        case 'find':
+            $limit = max(1, min(200, (int)($input['limit'] ?? 25)));
+            $results = searchEntries(readBibFile(), $input, $limit);
+            jsonResponse(['count' => count($results), 'entries' => $results]);
+            break;
+
+        case 'status':
+            $entries = readBibFile();
+            $problems = 0;
+            foreach ($entries as $entry) {
+                foreach (findLatexIssues($entry['fields']) as $issue) {
+                    if ($issue['severity'] === 'error') {
+                        $problems++;
+                        break;
+                    }
+                }
+            }
+            $exists = file_exists(BIB_FILE);
+            $lastChange = readChangeLog(1);
+            jsonResponse([
+                'entryCount' => count($entries),
+                'sha256' => $exists ? hash_file('sha256', BIB_FILE) : null,
+                'bytes' => $exists ? filesize(BIB_FILE) : 0,
+                'lastModified' => $exists ? gmdate('Y-m-d\TH:i:s\Z', filemtime(BIB_FILE)) : null,
+                'entriesWithLatexIssues' => $problems,
+                'lastChange' => $lastChange[0] ?? null
+            ]);
+            break;
+
+        case 'diff':
+            $text = inputText($input, 'bibtex');
+            if (trim($text) === '') {
+                errorResponse('Provide a .bib file ("file" upload) or its text ("bibtex")');
+            }
+            jsonResponse(diffBib(readBibFile(), BibTeXParser::parse($text)));
+            break;
+
+        case 'export_subset':
+            $keys = $input['keys'] ?? [];
+            if (is_string($keys)) {
+                $keys = preg_split('/[\s,]+/', $keys, -1, PREG_SPLIT_NO_EMPTY);
+            }
+            $aux = inputText($input, 'aux');
+            if (trim($aux) !== '') {
+                $fromAux = extractKeysFromAux($aux);
+                // A pasted list of keys is accepted in place of an .aux file
+                if (empty($fromAux) && !preg_match('/\\\\/', $aux)) {
+                    $fromAux = preg_split('/[\s,]+/', $aux, -1, PREG_SPLIT_NO_EMPTY);
+                }
+                $keys = array_merge($keys, $fromAux);
+            }
+            $keys = array_values(array_unique(array_filter(array_map('trim', array_map('strval', $keys)))));
+            if (empty($keys)) {
+                errorResponse('Provide citation keys ("keys") or an .aux file ("file" upload or "aux" text)');
+            }
+            $entries = readBibFile();
+            $subset = [];
+            $taken = [];
+            $missing = [];
+            $renamed = [];
+            foreach ($keys as $key) {
+                $hit = resolveKey($entries, $key);
+                if ($hit === null) {
+                    $missing[] = $key;
+                    continue;
+                }
+                $entry = $entries[$hit['index']];
+                if ($hit['via'] === 'alias') {
+                    $renamed[] = ['cited' => $key, 'current' => $entry['citekey']];
+                }
+                if (!isset($taken[$entry['citekey']])) {
+                    $taken[$entry['citekey']] = true;
+                    $subset[] = $entry;
+                }
+            }
+            jsonResponse([
+                'requested' => count($keys),
+                'found' => count($subset),
+                'missing' => $missing,
+                'renamed' => $renamed,
+                'bibtex' => BibTeXParser::format($subset)
+            ]);
+            break;
+
+        case 'changelog':
+            $limit = max(1, min(2000, (int)($input['limit'] ?? 200)));
+            jsonResponse(['records' => readChangeLog($limit, (string)($input['since'] ?? ''))]);
+            break;
+
+        case 'validate_entry':
+            $entry = $input['entry'] ?? null;
+            if (!is_array($entry) || !isset($entry['fields']) || !is_array($entry['fields'])) {
+                errorResponse('Invalid entry data');
+            }
+            jsonResponse(['issues' => findLatexIssues($entry['fields'])]);
+            break;
+
+        case 'validate_bibtex':
+            $entries = readBibFile();
+            $errors = [];
+            foreach ($entries as $entry) {
+                $issues = findLatexIssues($entry['fields']);
+                if (!empty($issues)) {
+                    $errors[] = ['citekey' => $entry['citekey'], 'type' => $entry['type'], 'errors' => $issues];
+                }
+            }
+            jsonResponse([
+                'valid' => empty($errors),
+                'errorCount' => array_sum(array_map(fn($e) => count($e['errors']), $errors)),
+                'entriesWithErrors' => count($errors),
+                'totalEntries' => count($entries),
+                'errors' => $errors
+            ]);
+            break;
+    }
+}
+
+/**
  * API Response helpers
  */
 /**
@@ -1398,6 +1976,11 @@ function errorResponse(string $message, int $status = 400): void {
 function handleRequest(): void {
     $method = $_SERVER['REQUEST_METHOD'];
     
+    // Read-only API token (optional; see README). A valid token allows only download
+    // and the read-only actions.
+    $tokenAuth = authenticateToken();
+    $GLOBALS['BIBLIO_TOKEN_AUTH'] = $tokenAuth;
+    
     // Handle GET for download
     if ($method === 'GET' && isset($_GET['action']) && $_GET['action'] === 'download') {
         header('Content-Type: text/plain; charset=utf-8');
@@ -1429,6 +2012,21 @@ function handleRequest(): void {
     
     $action = $input['action'] ?? '';
     $sessionId = $input['session_id'] ?? '';
+    
+    // Actions that only read the database need no session and take no lock
+    if (in_array($action, READ_ONLY_ACTIONS, true)) {
+        try {
+            handleReadOnlyAction($action, is_array($input) ? $input : []);
+        } catch (Exception $e) {
+            errorResponse($e->getMessage(), 500);
+        }
+        return;
+    }
+    
+    // A token never authorizes a change
+    if ($tokenAuth) {
+        errorResponse('The API token is read-only', 403);
+    }
     
     // Session management actions (don't require lock)
     if ($action === 'check_session') {
@@ -1500,21 +2098,55 @@ function handleRequest(): void {
                 // Check if updating existing or adding new
                 $existingIndex = findEntry($entries, $entry['citekey']);
                 $originalCitekey = $input['originalCitekey'] ?? null;
+                $changeAction = 'add';
+
+                // Aliases (former keys) survive edits that do not mention them, such as a
+                // refresh from the DOI. Only the entry form, which shows them, may remove them.
+                $aliasesEdited = !empty($input['aliasesEdited']);
+                $sourceIndex = findEntry($entries, $originalCitekey ?: $entry['citekey']);
+                if (!$aliasesEdited && $sourceIndex !== null && !isset($entry['fields']['ids'])) {
+                    $kept = getAliases($entries[$sourceIndex]);
+                    if (!empty($kept)) {
+                        $entry['fields']['ids'] = implode(', ', $kept);
+                    }
+                }
+                $changeDetails = ['citekey' => $entry['citekey']];
+                
+                // A citekey may not collide with another entry's alias (former key)
+                $aliasIndex = findEntryByAlias($entries, $entry['citekey']);
+                if ($aliasIndex !== null && $entries[$aliasIndex]['citekey'] !== $originalCitekey
+                        && $entries[$aliasIndex]['citekey'] !== $entry['citekey']) {
+                    errorResponse('This citekey is a former key (alias) of ' . $entries[$aliasIndex]['citekey']);
+                }
                 
                 if ($originalCitekey && $originalCitekey !== $entry['citekey']) {
                     // Renaming citekey - check new one doesn't exist
                     if ($existingIndex !== null) {
                         errorResponse('An entry with this citekey already exists');
                     }
-                    // Remove old entry
+                    // Remove old entry, keeping its key (and earlier keys) as aliases
                     $oldIndex = findEntry($entries, $originalCitekey);
+                    $formerKeys = [$originalCitekey];
                     if ($oldIndex !== null) {
                         array_splice($entries, $oldIndex, 1);
                     }
+                    addAliases($entry, $formerKeys);
                     $entries[] = $entry;
+                    $changeAction = 'rename';
+                    $changeDetails = ['citekey' => $entry['citekey'], 'oldCitekey' => $originalCitekey];
                 } elseif ($existingIndex !== null) {
                     // Update existing
+                    $before = normalizedEntryFields($entries[$existingIndex]);
+                    $after = normalizedEntryFields($entry);
+                    $changedFields = [];
+                    foreach (array_unique(array_merge(array_keys($before), array_keys($after))) as $name) {
+                        if (($before[$name] ?? null) !== ($after[$name] ?? null)) {
+                            $changedFields[] = $name;
+                        }
+                    }
                     $entries[$existingIndex] = $entry;
+                    $changeAction = 'update';
+                    $changeDetails['fields'] = $changedFields;
                 } else {
                     // Check for duplicate DOI
                     if (isset($entry['fields']['doi'])) {
@@ -1532,7 +2164,10 @@ function handleRequest(): void {
                 }
                 
                 writeBibFile($entries);
-                jsonResponse(['success' => true, 'entry' => $entry]);
+                if ($changeAction !== 'update' || !empty($changeDetails['fields'])) {
+                    logChange($changeAction, $changeDetails);
+                }
+                jsonResponse(['success' => true, 'entry' => $entry, 'issues' => findLatexIssues($entry['fields'])]);
                 break;
                 
             case 'delete':
@@ -1550,6 +2185,7 @@ function handleRequest(): void {
                 
                 array_splice($entries, $index, 1);
                 writeBibFile($entries);
+                logChange('delete', ['citekey' => $citekey]);
                 jsonResponse(['success' => true]);
                 break;
                 
@@ -1570,9 +2206,13 @@ function handleRequest(): void {
                 $existingByKey = [];
                 $existingByDoi = [];
                 $existingByTitle = [];
+                $existingByAlias = [];
                 
                 foreach ($existingEntries as $entry) {
                     $existingByKey[$entry['citekey']] = $entry;
+                    foreach (getAliases($entry) as $alias) {
+                        $existingByAlias[$alias] = $entry;
+                    }
                     
                     // Index by DOI
                     if (!empty($entry['fields']['doi'])) {
@@ -1617,7 +2257,10 @@ function handleRequest(): void {
                     $existingMatch = null;
                     $matchType = '';
                     
-                    if ($importedDoi && isset($existingByDoi[$importedDoi])) {
+                    if (!isset($existingByKey[$key]) && isset($existingByAlias[$key])) {
+                        $existingMatch = $existingByAlias[$key];
+                        $matchType = 'former key';
+                    } elseif ($importedDoi && isset($existingByDoi[$importedDoi])) {
                         $existingMatch = $existingByDoi[$importedDoi];
                         $matchType = 'DOI';
                     } elseif ($importedTitle && strlen($importedTitle) > 10 && isset($existingByTitle[$importedTitle])) {
@@ -1684,6 +2327,7 @@ function handleRequest(): void {
                 
                 $merged = array_merge($existingEntries, $newEntries);
                 writeBibFile($merged);
+                logChange('import', ['count' => count($newEntries), 'citekeys' => array_slice(array_column($newEntries, 'citekey'), 0, 200)]);
                 jsonResponse(['success' => true, 'importedCount' => count($newEntries)]);
                 break;
                 
@@ -1723,6 +2367,7 @@ function handleRequest(): void {
                 
                 if ($changed) {
                     writeBibFile($entries);
+                    logChange('clean_title', ['citekey' => $citekey]);
                 }
                 
                 jsonResponse(['success' => true, 'changed' => $changed]);
@@ -1743,6 +2388,9 @@ function handleRequest(): void {
                 }
                 
                 writeBibFile($entries);
+                if ($cleaned > 0) {
+                    logChange('clean_all_titles', ['count' => $cleaned]);
+                }
                 jsonResponse(['success' => true, 'cleanedCount' => $cleaned, 'totalCount' => count($entries)]);
                 break;
             
@@ -2652,6 +3300,7 @@ function handleRequest(): void {
                 $entries = readBibFile();
                 $rekeyed = 0;
                 $removedEntries = [];
+                $rekeyLog = [];
                 
                 // Step 1: Generate new citekeys for all entries
                 $rekeyedEntries = [];
@@ -2687,10 +3336,14 @@ function handleRequest(): void {
                 $finalEntries = [];
                 foreach ($keyGroups as $newKey => $group) {
                     if (count($group) === 1) {
-                        // No conflict - just update citekey
+                        // No conflict - just update citekey, keeping the old one as an alias
                         $item = $group[0];
                         $entry = $item['entry'];
                         $entry['citekey'] = $newKey;
+                        addAliases($entry, [$item['oldKey']]);
+                        if ($item['oldKey'] !== $newKey) {
+                            $rekeyLog[] = ['oldCitekey' => $item['oldKey'], 'citekey' => $newKey];
+                        }
                         $finalEntries[] = $entry;
                     } else {
                         // Conflict - sort by priority: hasDoi, hasIssn, fieldCount
@@ -2711,6 +3364,16 @@ function handleRequest(): void {
                         $best = $group[0];
                         $entry = $best['entry'];
                         $entry['citekey'] = $newKey;
+                        // Keep every key in the group, and their aliases, as aliases of the survivor
+                        $formerKeys = [];
+                        foreach ($group as $member) {
+                            $formerKeys[] = $member['oldKey'];
+                            $formerKeys = array_merge($formerKeys, getAliases($member['entry']));
+                            if ($member['oldKey'] !== $newKey) {
+                                $rekeyLog[] = ['oldCitekey' => $member['oldKey'], 'citekey' => $newKey];
+                            }
+                        }
+                        addAliases($entry, $formerKeys);
                         $finalEntries[] = $entry;
                         
                         // Record removed entries
@@ -2726,6 +3389,11 @@ function handleRequest(): void {
                 
                 // Write the deduplicated entries
                 writeBibFile($finalEntries);
+                logChange('deduplicate_rekey', [
+                    'rekeyed' => $rekeyed,
+                    'duplicatesRemoved' => count($removedEntries),
+                    'renames' => array_slice($rekeyLog, 0, 500)
+                ]);
                 
                 jsonResponse([
                     'rekeyed' => $rekeyed,
@@ -2939,79 +3607,17 @@ function handleRequest(): void {
                 }
                 break;
             
-            case 'validate_bibtex':
-                // Validate BibTeX file for common errors
-                $entries = parseBibtex($bibFile);
-                $errors = [];
-                
-                foreach ($entries as $entry) {
-                    $entryErrors = [];
-                    $citekey = $entry['citekey'];
-                    
-                    foreach ($entry['fields'] as $field => $value) {
-                        // Check for unescaped special LaTeX characters
-                        // Look for & not preceded by \ and not part of &amp; etc.
-                        if (preg_match('/(?<!\\\\)&(?!amp;|lt;|gt;|nbsp;|quot;)/', $value)) {
-                            $entryErrors[] = [
-                                'field' => $field,
-                                'type' => 'unescaped_ampersand',
-                                'message' => "Unescaped '&' character",
-                                'value' => $value,
-                                'fix' => preg_replace('/(?<!\\\\)&(?!amp;|lt;|gt;|nbsp;|quot;)/', '\\&', $value)
-                            ];
-                        }
-                        
-                        // Check for unescaped % (comment character in LaTeX)
-                        if (preg_match('/(?<!\\\\)%/', $value)) {
-                            $entryErrors[] = [
-                                'field' => $field,
-                                'type' => 'unescaped_percent',
-                                'message' => "Unescaped '%' character",
-                                'value' => $value,
-                                'fix' => preg_replace('/(?<!\\\\)%/', '\\%', $value)
-                            ];
-                        }
-                        
-                        // Check for unescaped # outside of string concatenation context
-                        // In BibTeX, # is used for string concatenation, but inside field values it should be escaped
-                        if (preg_match('/(?<!\\\\)#/', $value)) {
-                            $entryErrors[] = [
-                                'field' => $field,
-                                'type' => 'unescaped_hash',
-                                'message' => "Unescaped '#' character",
-                                'value' => $value,
-                                'fix' => preg_replace('/(?<!\\\\)#/', '\\#', $value)
-                            ];
-                        }
-                    }
-                    
-                    if (!empty($entryErrors)) {
-                        $errors[] = [
-                            'citekey' => $citekey,
-                            'type' => $entry['type'],
-                            'errors' => $entryErrors
-                        ];
-                    }
-                }
-                
-                jsonResponse([
-                    'valid' => empty($errors),
-                    'errorCount' => array_sum(array_map(fn($e) => count($e['errors']), $errors)),
-                    'entriesWithErrors' => count($errors),
-                    'totalEntries' => count($entries),
-                    'errors' => $errors
-                ]);
-                break;
-            
             case 'fix_bibtex_errors':
-                // Fix specified BibTeX errors
+                // Apply specified field corrections (for example, the fixes that
+                // validate_entry or validate_bibtex suggest)
                 $fixes = $input['fixes'] ?? [];
                 if (empty($fixes)) {
                     errorResponse('No fixes specified');
                 }
                 
-                $entries = parseBibtex($bibFile);
+                $entries = readBibFile();
                 $fixedCount = 0;
+                $fixedKeys = [];
                 
                 foreach ($fixes as $fix) {
                     $citekey = $fix['citekey'] ?? '';
@@ -3024,15 +3630,16 @@ function handleRequest(): void {
                         if ($entry['citekey'] === $citekey && isset($entry['fields'][$field])) {
                             $entry['fields'][$field] = $newValue;
                             $fixedCount++;
+                            $fixedKeys[$citekey] = true;
                             break;
                         }
                     }
                     unset($entry);
                 }
                 
-                // Save the fixed entries
                 if ($fixedCount > 0) {
-                    saveBibtex($bibFile, $entries);
+                    writeBibFile($entries);
+                    logChange('fix_latex', ['count' => $fixedCount, 'citekeys' => array_slice(array_keys($fixedKeys), 0, 200)]);
                 }
                 
                 jsonResponse([

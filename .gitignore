@@ -15,10 +15,13 @@
 public/refs.bib
 public/refs.bib.bak
 public/.session_lock
+public/.changelog.jsonl
+public/refs.bib.tmp
 
 # Sensitive config files
 public/.htaccess
 public/.htpasswd
+public/.api_token
 
 # Logs
 *.log

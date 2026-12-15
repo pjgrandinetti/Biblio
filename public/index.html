@@ -21,6 +21,9 @@
                     <button id="btn-clean-titles" class="dropdown-item" title="Wrap acronyms, formulas, and capitalized words in braces for proper LaTeX rendering">Clean Titles</button>
                     <button id="btn-refresh-all-dois" class="dropdown-item" title="Re-fetch metadata from CrossRef for all entries with DOIs">Refresh from DOIs</button>
                     <button id="btn-validate" class="dropdown-item" title="Check all entries for common errors">Validate Entries</button>
+                    <button id="btn-compare" class="dropdown-item" title="Compare a .bib file (for example, a manuscript's copy) with this database, without changing either">Compare .bib (Sync Check)</button>
+                    <button id="btn-export-subset" class="dropdown-item" title="Download only the entries a manuscript cites, from its .aux file or a list of keys">Export Cited Subset</button>
+                    <button id="btn-changelog" class="dropdown-item" title="See who added, changed, renamed or deleted entries, and when">Change Log</button>
                     <button id="btn-deduplicate" class="dropdown-item" title="Regenerate all citekeys and remove duplicates (keeps entries with DOIs)">Deduplicate &amp; Rekey</button>
                 </div>
             </div>
@@ -31,6 +34,7 @@
     <main>
         <!-- Entry List View -->
         <section id="view-list" class="view active">
+            <div id="db-banner" class="db-banner" style="display: none;"></div>
             <div class="controls">
                 <input type="text" id="search-input" placeholder="Search by author, title, year, journal...">
                 <select id="filter-type">
@@ -56,6 +60,7 @@
                             <th class="sortable" data-sort="title">Title</th>
                             <th class="sortable" data-sort="year">Year</th>
                             <th class="sortable" data-sort="type">Type</th>
+                            <th class="col-actions"></th>
                         </tr>
                     </thead>
                     <tbody id="entries-body">
@@ -237,6 +242,11 @@
                 </div>
 
                 <div class="form-row">
+                    <label for="entry-ids">Former Keys:</label>
+                    <input type="text" id="entry-ids" placeholder="Aliases, comma-separated (filled in automatically when a citekey changes)" title="Earlier citekeys of this entry. Searches, imports and exports recognize them, so manuscripts citing an old key can still be matched.">
+                </div>
+
+                <div class="form-row">
                     <label for="entry-note">Note:</label>
                     <textarea id="entry-note" rows="2" placeholder="Additional notes"></textarea>
                 </div>
@@ -335,6 +345,19 @@
             </div>
         </div>
     </div>
+
+    <!-- Tool Results Modal (compare, export subset, change log) -->
+    <div id="modal-tool" class="modal">
+        <div class="modal-content modal-validate modal-tool">
+            <h3 id="tool-title"></h3>
+            <div id="tool-body"></div>
+            <div class="modal-actions">
+                <button id="btn-tool-close" class="btn btn-secondary">Close</button>
+            </div>
+        </div>
+    </div>
+    <input type="file" id="compare-file" accept=".bib" style="display: none;">
+    <input type="file" id="subset-file" accept=".aux,.txt" style="display: none;">
 
     <!-- DOI Selection Modal -->
     <div id="modal-doi-select" class="modal">
